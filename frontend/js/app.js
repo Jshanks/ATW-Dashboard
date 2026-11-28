@@ -1991,6 +1991,7 @@ function applyVersionBadge(cfg) {
     var projectHealthBusy = false;
     var PROJECT_HEALTH_LOG_PAGE_SIZE = 10;
     var projectHealthLogVisibleCount = PROJECT_HEALTH_LOG_PAGE_SIZE;
+    var projectHealthLogRoleFilter = "all";
     var projectHealthModal = document.getElementById("project-health-modal");
     var btnProjectHealth = document.getElementById("btn-project-health");
     var btnCloseProjectHealth = document.getElementById("btn-close-project-health");
@@ -2151,26 +2152,90 @@ function applyVersionBadge(cfg) {
         return preview;
     }
 
+    function projectHealthDecisionRole(entry) {
+        // Older persisted entries have no role snapshot. Never infer their
+        // historical role from today's policy assignments.
+        var role = entry && entry.project_role;
+        return ["primary", "secondary", "both", "system"].indexOf(role) >= 0 ? role : "unknown";
+    }
+
+    function projectHealthRoleBadge(role) {
+        var classes = {
+            primary: "bg-blue-950 text-blue-300 border-blue-700",
+            secondary: "bg-purple-950 text-purple-300 border-purple-700",
+            both: "bg-indigo-950 text-indigo-300 border-indigo-700",
+            system: "bg-gray-800 text-gray-300 border-gray-600",
+            unknown: "bg-gray-900 text-gray-500 border-gray-700"
+        };
+        return '<span class="inline-block rounded border px-2 py-0.5 text-xs font-semibold whitespace-nowrap ' +
+            classes[role] + '">' + (role === "unknown" ? "LEGACY" : role.toUpperCase()) + '</span>';
+    }
+
+    function ensureProjectHealthDecisionControls(body) {
+        var table = body.closest("table");
+        if (!table) return;
+        var header = table.querySelector("thead tr");
+        if (header && !header.querySelector('[data-project-health-role-header]')) {
+            var heading = document.createElement("th");
+            heading.textContent = "Project";
+            heading.dataset.projectHealthRoleHeader = "1";
+            heading.className = "py-2 pr-4 text-left";
+            header.insertBefore(heading, header.children[1] || null);
+        }
+        if (document.getElementById("project-health-log-role-filter")) return;
+        var wrapper = document.createElement("div");
+        wrapper.className = "flex items-center gap-2 mb-3 text-xs text-gray-400";
+        var label = document.createElement("label");
+        label.htmlFor = "project-health-log-role-filter";
+        label.textContent = "Project:";
+        var select = document.createElement("select");
+        select.id = "project-health-log-role-filter";
+        select.className = "rounded border border-gray-700 bg-gray-800 text-gray-200 px-2 py-1";
+        [["all", "All"], ["primary", "Primary"], ["secondary", "Secondary"],
+         ["both", "Both"], ["system", "System"], ["unknown", "Legacy"]].forEach(function (item) {
+            var option = document.createElement("option");
+            option.value = item[0];
+            option.textContent = item[1];
+            select.appendChild(option);
+        });
+        select.value = projectHealthLogRoleFilter;
+        select.addEventListener("change", function () {
+            projectHealthLogRoleFilter = select.value;
+            projectHealthLogVisibleCount = PROJECT_HEALTH_LOG_PAGE_SIZE;
+            renderProjectHealthDecisionLog(projectHealthState ? projectHealthState.decision_log : []);
+        });
+        wrapper.appendChild(label);
+        wrapper.appendChild(select);
+        table.parentNode.insertBefore(wrapper, table);
+    }
+
     function renderProjectHealthDecisionLog(entries) {
         var body = document.getElementById("project-health-decision-log");
         var count = document.getElementById("project-health-log-count");
         var controls = document.getElementById("project-health-log-controls");
         if (!body) return;
+        ensureProjectHealthDecisionControls(body);
         entries = Array.isArray(entries) ? entries : [];
-        var visibleEntries = entries.slice(0, projectHealthLogVisibleCount);
-        if (!entries.length) {
-            body.innerHTML = '<tr><td colspan="4" class="py-6 text-center text-gray-500">No Project Health decisions recorded.</td></tr>';
+        var filtered = entries.filter(function (entry) {
+            return projectHealthLogRoleFilter === "all" || projectHealthDecisionRole(entry) === projectHealthLogRoleFilter;
+        });
+        var visibleEntries = filtered.slice(0, projectHealthLogVisibleCount);
+        if (!filtered.length) {
+            body.innerHTML = '<tr><td colspan="5" class="py-6 text-center text-gray-500">No matching Project Health decisions recorded.</td></tr>';
         } else {
             body.innerHTML = visibleEntries.map(function (entry) {
                 var details = entry.message || "";
-                if (entry.details && entry.details.to_state) details += " (" + entry.details.to_state + ")";
                 if (entry.details && entry.details.reason) details += " · " + String(entry.details.reason).replace(/_/g, " ");
-                return '<tr class="border-b border-gray-800/70 align-top"><td class="py-3 pr-4 whitespace-nowrap text-gray-400">' + escapeHtml(new Date(entry.timestamp * 1000).toLocaleString()) + '</td><td class="py-3 pr-4 text-gray-300">' + escapeHtml(String(entry.event || "").replace(/_/g, " ")) + '</td><td class="py-3 pr-4 text-gray-400">' + escapeHtml(entry.actor || "") + '</td><td class="py-3 text-gray-300">' + escapeHtml(details) + '</td></tr>';
+                var eventLabel = String(entry.event || "").replace(/_/g, " ");
+                // Keep the directional completion wording in the event column.
+                if (entry.event === "automatic_failback_completed") eventLabel = "automatic failback to primary completed";
+                if (entry.event === "automatic_failover_completed") eventLabel = "automatic failover to secondary completed";
+                return '<tr class="border-b border-gray-800/70 align-top"><td class="py-3 pr-4 whitespace-nowrap text-gray-400">' + escapeHtml(new Date(entry.timestamp * 1000).toLocaleString()) + '</td><td class="py-3 pr-4">' + projectHealthRoleBadge(projectHealthDecisionRole(entry)) + '</td><td class="py-3 pr-4 text-gray-300">' + escapeHtml(eventLabel) + '</td><td class="py-3 pr-4 text-gray-400">' + escapeHtml(entry.actor || "") + '</td><td class="py-3 text-gray-300">' + escapeHtml(details) + '</td></tr>';
             }).join("");
         }
-        if (count) count.textContent = "Showing " + visibleEntries.length + " of " + entries.length + " entries";
-        if (controls) controls.classList.toggle("hidden", entries.length <= PROJECT_HEALTH_LOG_PAGE_SIZE);
-        if (btnProjectHealthLogMore) btnProjectHealthLogMore.classList.toggle("hidden", visibleEntries.length >= entries.length);
+        if (count) count.textContent = "Showing " + visibleEntries.length + " of " + filtered.length + " matching entries" + (filtered.length !== entries.length ? " (" + entries.length + " total)" : "");
+        if (controls) controls.classList.toggle("hidden", filtered.length <= PROJECT_HEALTH_LOG_PAGE_SIZE);
+        if (btnProjectHealthLogMore) btnProjectHealthLogMore.classList.toggle("hidden", visibleEntries.length >= filtered.length);
         if (btnProjectHealthLogLess) btnProjectHealthLogLess.classList.toggle("hidden", projectHealthLogVisibleCount <= PROJECT_HEALTH_LOG_PAGE_SIZE);
     }
 

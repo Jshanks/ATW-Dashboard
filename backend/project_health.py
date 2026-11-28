@@ -73,6 +73,7 @@ _policy: dict[str, Any] = {}
 _role_assignments: dict[str, str] = {}
 _runtime: dict[str, Any] = {}
 _decision_log: deque = deque(maxlen=MAX_DECISION_LOG_ENTRIES)
+_observed_health_states: dict[str, str] = {}
 _last_save_monotonic = 0.0
 SAVE_INTERVAL_SECONDS = 60
 
@@ -192,6 +193,7 @@ def _serialize_locked() -> dict[str, Any]:
         "baseline_mode": "per_eligible_warrior_rolling_excluding_recent_hour",
         "runtime": copy.deepcopy(_runtime),
         "decision_log": list(_decision_log),
+        "observed_health_states": copy.deepcopy(_observed_health_states),
     }
 
 
@@ -218,7 +220,7 @@ def save() -> None:
 
 def load() -> None:
     """Load project-health state and discard tracker samples older than 48 hours."""
-    global _policy, _role_assignments, _runtime, _decision_log, _baseline_established, _project_queue
+    global _policy, _role_assignments, _runtime, _decision_log, _baseline_established, _project_queue, _observed_health_states
     if not os.path.exists(STATE_FILE):
         with _lock:
             _policy = _default_policy()
@@ -299,6 +301,11 @@ def load() -> None:
             for runtime_key in _runtime:
                 if runtime_key in raw_runtime:
                     _runtime[runtime_key] = raw_runtime[runtime_key]
+        raw_observed = raw_state.get("observed_health_states", {})
+        _observed_health_states = {
+            str(project): state for project, state in raw_observed.items()
+            if isinstance(project, str) and isinstance(state, str)
+        } if isinstance(raw_observed, dict) else {}
         raw_log = raw_state.get("decision_log", [])
         _decision_log = deque(
             (entry for entry in raw_log if isinstance(entry, dict)),
@@ -595,6 +602,8 @@ def _operator_state(
 
 
 def _last_health_state_locked(project_slug: str) -> str | None:
+    if project_slug in _observed_health_states:
+        return _observed_health_states[project_slug]
     for entry in reversed(_decision_log):
         if entry.get("event") == "health_state_changed" and entry.get("details", {}).get("project") == project_slug:
             return entry.get("details", {}).get("to_state")
@@ -711,26 +720,42 @@ def evaluate_project_health(project_slug: str, now: float | None = None) -> dict
     }
 
 def update_health_state_log(project_slug: str) -> dict[str, Any]:
-    """Evaluate health and log a state transition when the visible state changes."""
+    """Track every observed state, but audit only meaningful health transitions.
+
+    Monitoring and classification remain independent of decision-log suppression.
+    """
     evaluation = evaluate_project_health(project_slug)
     with _lock:
-        previous_state = _last_health_state_locked(project_slug)
-        if previous_state != evaluation["state"]:
-            _append_decision_locked(
-                "health_state_changed",
-                "Project health changed from %s to %s" % (
-                    previous_state or "uninitialized",
-                    evaluation["state"],
-                ),
-                "monitor",
-                {
-                    "project": project_slug,
-                    "from_state": previous_state,
-                    "to_state": evaluation["state"],
-                    "item_activity_ratio": evaluation["item_activity_ratio"],
-                    "byte_activity_ratio": evaluation["byte_activity_ratio"],
-                },
-            )
+        previous = _last_health_state_locked(project_slug)
+        current = evaluation["state"]
+        if previous != current:
+            _observed_health_states[project_slug] = current
+            # Intermediate counters and short-lived throughput oscillations are
+            # operational observations, not durable decisions.
+            def category(state: str | None) -> str:
+                if not state:
+                    return "initial"
+                if state.startswith("Evaluating "):
+                    return "evaluation"
+                if state in ("Recovering", "Reduced activity", "Building baseline"):
+                    return "transient"
+                if state in ("Healthy", "Failover cooldown"):
+                    return "healthy"
+                if state in ("Likely stalled", "Queue exhausted", "Queue nearly exhausted"):
+                    return "unhealthy"
+                return "other"
+
+            before, after = category(previous), category(current)
+            if after in ("healthy", "unhealthy") and before != after:
+                _append_decision_locked(
+                    "health_state_changed",
+                    "Project health: %s -> %s" % (previous or "uninitialized", current),
+                    "monitor",
+                    {"project": project_slug, "from_state": previous,
+                     "to_state": current,
+                     "item_activity_ratio": evaluation["item_activity_ratio"],
+                     "byte_activity_ratio": evaluation["byte_activity_ratio"]},
+                )
     save()
     return evaluation
 
@@ -1150,7 +1175,7 @@ def complete_automatic_failover(switched: int, failed: int, results: dict[str, A
         }
         _append_decision_locked(
             "automatic_failover_completed" if failed == 0 else "automatic_failover_partial",
-            "Automatic failover finished",
+            "Automatic failover to secondary completed" if failed == 0 else "Automatic failover to secondary partially completed",
             "automation",
             {"switched": switched, "failed": failed, "results": copy.deepcopy(results)},
         )
@@ -1309,7 +1334,7 @@ def complete_automatic_failback(
         }
         _append_decision_locked(
             "automatic_failback_completed" if failed == 0 else "automatic_failback_partial",
-            "Automatic failback to primary finished",
+            "Automatic failback to primary completed" if failed == 0 else "Automatic failback to primary partially completed",
             "automation",
             {"switched": switched, "failed": failed, "results": copy.deepcopy(results)},
         )
@@ -1340,19 +1365,63 @@ def reset_primary_baseline(confirmation: str, actor: str = "dashboard") -> dict[
     return {"project": primary, "deleted_samples": deleted_samples, "baseline_phase": "building", "automatic_failover_armed": policy.get("automatic_failover_enabled", False), "automatic_failover_available": False}
 
 
+def _decision_role_locked(event: str, details: dict[str, Any]) -> str:
+    """Snapshot project role when the decision occurs."""
+    if event.startswith("automatic_failback"):
+        return "primary"
+    if event.startswith("automatic_failover"):
+        return "secondary"
+    if event in ("policy_updated", "roles_assigned", "monitoring_enabled", "monitoring_disabled"):
+        return "system"
+    destination = details.get("destination")
+    if destination in ("primary", "secondary"):
+        return destination
+    project = details.get("project")
+    if project and project == _policy.get("primary_project"):
+        return "primary"
+    if project and project == _policy.get("fallback_project"):
+        return "secondary"
+    if event.startswith("manual_failover") or event == "manual_fleet_mode_updated":
+        return "both"
+    return "system"
+
+
 def _append_decision_locked(
     event: str,
     message: str,
     actor: str,
     details: dict[str, Any],
 ) -> dict[str, Any]:
+    timestamp = time.time()
+    role = _decision_role_locked(event, details)
+    # A completed, cancelled or partially completed automatic transition
+    # supersedes its trigger. Preserve its initial timestamp for auditing.
+    terminal_to_trigger = {
+        "automatic_failover_completed": "automatic_failover_triggered",
+        "automatic_failover_partial": "automatic_failover_triggered",
+        "automatic_failback_completed": "automatic_failback_triggered",
+        "automatic_failback_partial": "automatic_failback_triggered",
+        "automatic_failback_cancelled": "automatic_failback_triggered",
+    }
+    trigger = terminal_to_trigger.get(event)
+    started_at = None
+    if trigger:
+        for index in range(len(_decision_log) - 1, -1, -1):
+            prior = _decision_log[index]
+            if prior.get("event") == trigger:
+                started_at = prior.get("timestamp")
+                del _decision_log[index]
+                break
     entry = {
-        "timestamp": time.time(),
+        "timestamp": timestamp,
         "event": event,
         "message": message,
         "actor": str(actor or "dashboard")[:200],
+        "project_role": role,
         "details": copy.deepcopy(details),
     }
+    if started_at is not None:
+        entry["started_at"] = started_at
     _decision_log.append(entry)
     return entry
 
