@@ -441,6 +441,18 @@ class ProjectHealthSmokeTests(unittest.TestCase):
         evaluation = project_health.evaluate_project_health(PROJECT, now=BASE_TIME)
         self.assertEqual(evaluation["state"], "Evaluating stalled project 2/3")
 
+    def _install_frozen_recovery_fixture(self, evaluation) -> None:
+        """Model an existing, positive frozen reference with 75% live recovery."""
+        recent = evaluation["recent"]
+        assert recent["items"] > 0 and recent["bytes"] > 0
+        with project_health._lock:
+            project_health._runtime["frozen_recovery_reference"] = {
+                "project": PROJECT,
+                "items_per_hour": recent["items"] / 0.75,
+                "bytes_per_hour": recent["bytes"] / 0.75,
+                "captured_at": BASE_TIME - 3600,
+            }
+
     def test_recovery_requires_cooldown_activity_and_queue_runway(self) -> None:
         self._establish_minimum_baseline()
         with project_health._lock:
@@ -449,6 +461,7 @@ class ProjectHealthSmokeTests(unittest.TestCase):
             project_health._runtime["fleet_mode"] = "secondary"
             project_health._runtime["cooldown_until"] = BASE_TIME - 1
         evaluation = project_health.evaluate_project_health(PROJECT, now=BASE_TIME)
+        self._install_frozen_recovery_fixture(evaluation)
         evaluation["strongest_activity_ratio"] = 0.75
         evaluation["recent"]["current"] = True
         evaluation["baseline"]["established"] = True
@@ -527,6 +540,7 @@ class ProjectHealthSmokeTests(unittest.TestCase):
         for index in range(3):
             now = BASE_TIME + index * 300
             evaluation = project_health.evaluate_project_health(PROJECT, now=now)
+            self._install_frozen_recovery_fixture(evaluation)
             evaluation["strongest_activity_ratio"] = 0.75
             evaluation["recent"]["current"] = True
             evaluation["baseline"]["established"] = True
@@ -572,6 +586,7 @@ class ProjectHealthSmokeTests(unittest.TestCase):
         for index in range(3):
             observation = BASE_TIME + index * 300
             evaluation = project_health.evaluate_project_health(PROJECT, now=observation)
+            self._install_frozen_recovery_fixture(evaluation)
             evaluation["strongest_activity_ratio"] = 0.75
             evaluation["recent"]["current"] = True
             evaluation["baseline"]["established"] = True
@@ -627,6 +642,7 @@ class ProjectHealthSmokeTests(unittest.TestCase):
             project_health._runtime["consecutive_recovered_evaluations"] = 3
         project_health.cancel_automatic_failback("Queue stale", {"queue_stale": True})
         evaluation = project_health.evaluate_project_health(PROJECT, now=BASE_TIME)
+        self._install_frozen_recovery_fixture(evaluation)
         evaluation["strongest_activity_ratio"] = 0.75
         evaluation["recent"]["current"] = True
         evaluation["baseline"]["established"] = True
