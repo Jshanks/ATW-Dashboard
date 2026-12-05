@@ -1188,8 +1188,8 @@ def register_automatic_recovery_evaluation(
 ) -> dict[str, Any]:
     """Confirm that the primary is ready for automatic failback.
 
-    Recovery requires a current, established normalized baseline, at least one
-    activity ratio at or above 50%, and at least 60 minutes of fresh queue
+    Recovery requires a current, established normalized baseline, both item
+    and byte activity ratios at or above 50%, and at least 60 minutes of fresh queue
     runway. The existing stalled-evaluation count controls the number of
     consecutive five-minute recovery observations required.
     """
@@ -1200,7 +1200,8 @@ def register_automatic_recovery_evaluation(
     queue = evaluation.get("queue", {})
     readiness = evaluation.get("baseline", {})
     observation_at = evaluation.get("observation_at", recent.get("latest_sample_at"))
-    strongest_ratio = evaluation.get("strongest_activity_ratio")
+    item_ratio = evaluation.get("item_activity_ratio")
+    byte_ratio = evaluation.get("byte_activity_ratio")
     runway_minutes = queue.get("runway_minutes")
     cooldown_until = runtime.get("cooldown_until")
     cooldown_complete = not cooldown_until or current_time >= float(cooldown_until)
@@ -1212,10 +1213,12 @@ def register_automatic_recovery_evaluation(
         and not isinstance(runway_minutes, bool)
         and float(runway_minutes) >= FAILBACK_MINIMUM_RUNWAY_MINUTES
     )
-    activity_recovered = (
-        isinstance(strongest_ratio, (int, float))
-        and not isinstance(strongest_ratio, bool)
-        and float(strongest_ratio) >= FAILBACK_RECOVERY_RATIO
+    activity_recovered = all(
+        isinstance(ratio, (int, float))
+        and not isinstance(ratio, bool)
+        and math.isfinite(ratio)
+        and ratio >= FAILBACK_RECOVERY_RATIO
+        for ratio in (item_ratio, byte_ratio)
     )
     qualifying = (
         policy.get("monitoring_enabled")
