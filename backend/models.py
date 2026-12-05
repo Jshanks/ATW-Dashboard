@@ -79,6 +79,7 @@ class BulkSettingsRequest(BaseModel):
 
 
 class BulkProjectRequest(BaseModel):
+    switch_mode: str = Field("gradual", pattern="^(gradual|immediate)$")
     instance_names: list[str] = Field(..., description="List of instance names to update")
     project_name: str = Field(
         ...,

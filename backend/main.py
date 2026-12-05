@@ -808,22 +808,43 @@ async def list_projects():
 
 @app.post("/api/project/bulk")
 async def bulk_change_project(request: BulkProjectRequest):
+    """Switch selected Warriors, restarting only successful changes if requested."""
+    if request.switch_mode == "immediate" and _restart_lock.locked():
+        raise HTTPException(status_code=409, detail="Another restart operation is running")
     results = {}
-    for name in request.instance_names:
+    switched = []
+    for name in dict.fromkeys(request.instance_names):
         if name not in clients:
             results[name] = {"status": "error", "detail": "Not found"}
             continue
-
-        # If paused, update the saved project instead of sending to warrior
         if name in _pause_state:
             _pause_state[name]["project_slug"] = request.project_name
             _save_pause_state()
             results[name] = {"status": "ok", "note": "Resume project updated (instance is paused)"}
             continue
-
-        success = await clients[name].change_project(request.project_name)
+        client = clients[name]
+        if client.status.connection_state != ConnectionState.ONLINE or client.status.restarting:
+            results[name] = {"status": "error", "detail": "Offline or restarting"}
+            continue
+        try:
+            success = await client.change_project(request.project_name)
+        except Exception as error:
+            logger.warning("Bulk project switch failed for %s: %s", _safe_log(name), error)
+            success = False
         results[name] = {"status": "ok" if success else "error"}
-    return {"results": results}
+        if success:
+            switched.append(name)
+    restart_results = {}
+    if request.switch_mode == "immediate" and switched:
+        async with _restart_lock:
+            for start in range(0, len(switched), _RESTART_BATCH_SIZE):
+                batch = switched[start:start + _RESTART_BATCH_SIZE]
+                restart_results.update(dict(await asyncio.gather(*(_restart_one(name) for name in batch))))
+                if start + _RESTART_BATCH_SIZE < len(switched):
+                    await asyncio.sleep(_RESTART_BATCH_DELAY_SECONDS)
+    return {"results": results, "restart_results": restart_results,
+            "restart_accepted": sum(v.get("status") == "ok" for v in restart_results.values()),
+            "restart_failed": sum(v.get("status") != "ok" for v in restart_results.values())}
 
 
 # -- Immediate restart -------------------------------------------------------
@@ -1041,9 +1062,10 @@ async def get_project_health_history(project: str = ""):
 
 @app.put("/api/project-health/policy")
 async def update_project_health_policy(request: ProjectHealthPolicyRequest):
-    global _pending_primary_change
+    global _pending_primary_change, _pending_secondary_change
     previous_policy = project_health.get_policy()
     previous_primary_project = previous_policy.get("primary_project", "")
+    previous_fallback_project = previous_policy.get("fallback_project", "")
     try:
         policy = project_health.configure_policy(
             request.primary_project,
@@ -1065,9 +1087,13 @@ async def update_project_health_policy(request: ProjectHealthPolicyRequest):
             "from": previous_primary_project,
             "to": primary_project,
         }
+    if previous_fallback_project != policy.get("fallback_project"):
+        _pending_secondary_change = {"from": previous_fallback_project, "to": policy.get("fallback_project")}
     return {
         "status": "ok",
         "policy": policy,
+        "fallback_changed": previous_fallback_project != policy.get("fallback_project"),
+        "previous_fallback_project": previous_fallback_project,
         "primary_changed": previous_primary_project != primary_project,
         "previous_primary_project": previous_primary_project,
         "primary_project": primary_project,
@@ -1142,6 +1168,7 @@ _MANUAL_FAILOVER_BATCH_SIZE = 10
 _MANUAL_FAILOVER_BATCH_DELAY_SECONDS = 1
 _project_health_transition_lock = asyncio.Lock()
 _pending_primary_change = {"from": "", "to": ""}
+_pending_secondary_change = {"from": "", "to": ""}
 
 
 def _summarize_project_switch_results(results):
@@ -1264,6 +1291,11 @@ async def execute_manual_project_failover(request: ManualFailoverRequest):
     assignments = project_health.get_role_assignments()
     fallback_names = [name for name, role in assignments.items() if role == "fallback_fleet"]
     primary_canaries = [name for name, role in assignments.items() if role == "primary_canary"]
+    secondary_change_request = (
+        request.actor == "dashboard-secondary-change"
+        and request.target.value == "secondary"
+        and _pending_secondary_change.get("to") == policy.get("fallback_project")
+    )
     primary_change_request = (
         request.actor == "dashboard-primary-change"
         and request.target.value == "primary"
@@ -1313,9 +1345,8 @@ async def execute_manual_project_failover(request: ManualFailoverRequest):
             {"target_role": target_role, "target_project": target_project},
         )
         additional_allowed_projects = (
-            (_pending_primary_change.get("from", ""),)
-            if primary_change_request
-            else ()
+            (_pending_primary_change.get("from", ""),) if primary_change_request else
+            (_pending_secondary_change.get("from", ""),) if secondary_change_request else ()
         )
         for start in range(0, len(operation_names), _MANUAL_FAILOVER_BATCH_SIZE):
             batch = operation_names[start:start + _MANUAL_FAILOVER_BATCH_SIZE]
@@ -1354,6 +1385,8 @@ async def execute_manual_project_failover(request: ManualFailoverRequest):
     }
     if primary_change_request:
         _pending_primary_change = {"from": "", "to": ""}
+    if secondary_change_request:
+        _pending_secondary_change = {"from": "", "to": ""}
     final_details = {
         **event_details,
         **summary,

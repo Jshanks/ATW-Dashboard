@@ -1336,6 +1336,19 @@ activityChart.update("none");
         setSettingsStatus("Applying to " + selected.length + " warrior" + (selected.length === 1 ? "" : "s") + "\u2026", "info");
 
         try {
+            var bulkSwitchMode = "gradual";
+            if (pending.project) {
+                // The same modal uses neutral wording for arbitrary selected Warriors.
+                settingsApplyInFlight = false;
+                var selectionDescription = "Switch up to " + selected.length + " selected Warriors to " +
+                    getProjectLabel(pending.project) + ". Offline or restarting Warriors are skipped. Paused Warriors will use the new project on resume.";
+                bulkSwitchMode = await chooseSwitchBehavior(selectionDescription);
+                settingsApplyInFlight = true;
+                if (!bulkSwitchMode) {
+                    setSettingsStatus("Project change cancelled; no settings were applied.", "info");
+                    return;
+                }
+            }
             if (hasSettings) {
                 var settingsResult = await runBulkBatches(selected, "Applying settings to", settingsStatus, function (batch) {
                     return postBulk("/api/settings/bulk", { instance_names: batch, settings: pending.settings });
@@ -1345,13 +1358,23 @@ activityChart.update("none");
             }
             if (pending.project) {
                 var projectResult = await runBulkBatches(selected, "Applying project to", settingsStatus, function (batch) {
-                    return postBulk("/api/project/bulk", { instance_names: batch, project_name: pending.project });
+                    return fetch("/api/project/bulk", {
+                        method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ instance_names: batch, project_name: pending.project, switch_mode: bulkSwitchMode })
+                    }).then(async function (response) {
+                        if (!response.ok) throw new Error(await readErrorDetail(response));
+                        var body = await response.json();
+                        var counts = countResults(body);
+                        counts.failed += Number(body.restart_failed || 0);
+                        return counts;
+                    });
                 });
                 outcomeParts.push("Project: " + projectResult.ok + " switched" + (projectResult.failed ? ", " + projectResult.failed + " failed" : ""));
                 if (projectResult.failed) anyProblem = true;
             }
         } finally {
             settingsApplyInFlight = false;
+            updateApplyButton();
         }
 
         var outcomeText = outcomeParts.join(" \u00B7 ");
@@ -2584,7 +2607,7 @@ function applyVersionBadge(cfg) {
             Number(result.skipped_project_unknown || 0) + " unknown skipped · " +
             Number(result.failed || 0) + " failed";
     }
-    projectHealthPolicyForm.addEventListener("submit", function (event) {
+    projectHealthPolicyForm.addEventListener("submit", async function (event) {
         event.preventDefault();
         var primaryProject = primaryProjectSelect.value;
         var fallbackProject = fallbackProjectSelect.value;
@@ -2603,12 +2626,46 @@ function applyVersionBadge(cfg) {
         if (!Number.isInteger(stalledEvaluations) || stalledEvaluations < 2 || stalledEvaluations > 10) return setProjectHealthMessage("Stalled evaluations must be from 2 to 10.", "error");
         if (!Number.isInteger(cooldownHours) || cooldownHours < 1 || cooldownHours > 48) return setProjectHealthMessage("Cooldown must be from 1 to 48 hours.", "error");
         if (!Number.isInteger(stabilizationMinutes) || stabilizationMinutes < 15 || stabilizationMinutes > 120) return setProjectHealthMessage("Resume stabilization must be from 15 to 120 minutes.", "error");
+        var oldPolicy = projectHealthState && projectHealthState.policy ? projectHealthState.policy : {};
+        var primaryChanged = Boolean(oldPolicy.primary_project && oldPolicy.primary_project !== primaryProject);
+        var secondaryChanged = Boolean(oldPolicy.fallback_project && oldPolicy.fallback_project !== fallbackProject);
+        if (primaryChanged && secondaryChanged) {
+            setProjectHealthMessage("Change primary and secondary projects separately to review each fleet transition.", "error");
+            return;
+        }
+        var changedRole = primaryChanged ? "primary" : (secondaryChanged ? "secondary" : null);
+        var switchMode = null;
+        if (changedRole) {
+            var assignments = projectHealthState.roles || {};
+            var count = Object.keys(assignments).filter(function (name) {
+                return assignments[name] === "fallback_fleet" ||
+                    (primaryChanged && assignments[name] === "primary_canary");
+            }).length;
+            var from = primaryChanged ? oldPolicy.primary_project : oldPolicy.fallback_project;
+            var to = primaryChanged ? primaryProject : fallbackProject;
+            switchMode = await chooseSwitchBehavior("Change " + changedRole + " project from " + from + " to " + to +
+                ". Switch up to " + count + " assigned Warriors? Offline, paused, restarting, unknown-project, and unrelated-project Warriors are protected." +
+                (primaryChanged ? " Primary canaries are included." : " Primary canaries remain unchanged."));
+            if (!switchMode) return;
+        }
         setProjectHealthBusy(true);
         projectHealthRequest("api/project-health/policy", { method: "PUT", body: JSON.stringify({ primary_project: primaryProject, fallback_project: fallbackProject, canary_percent: canaryPercent, minimum_baseline_hours: minimumBaselineHours, full_baseline_hours: fullBaselineHours, monitoring_enabled: monitoringEnabledInput.checked, automatic_failover_enabled: automaticFailoverEnabledInput.checked, stalled_evaluations_required: stalledEvaluations, cooldown_hours: cooldownHours, resume_stabilization_minutes: stabilizationMinutes }) })
-            .then(function (result) {
+            .then(async function (result) {
                 projectHealthPreview = null;
                 showToast("Project Health policy saved", "success");
-                if (result.primary_changed) openPrimaryChangeDialog(result);
+                if (changedRole) {
+                    var response = await projectHealthRequest("api/project-health/failover", {
+                        method: "POST",
+                        body: JSON.stringify({
+                            target: changedRole,
+                            actor: primaryChanged ? "dashboard-primary-change" : "dashboard-secondary-change",
+                            switch_mode: switchMode
+                        })
+                    });
+                    showToast("Project switch: " + formatManualSwitchSummary(response) +
+                        (switchMode === "immediate" ? " · " + Number(response.restart_accepted || 0) + " restarts accepted" : " · gradual (no restarts)"),
+                        response.status === "partial" ? "info" : "success");
+                }
                 return loadProjectHealth();
             })
             .catch(function (error) { setProjectHealthMessage(error.message, "error"); })
@@ -2690,6 +2747,24 @@ function applyVersionBadge(cfg) {
     function closeProjectSwitchDialog() {
         projectSwitchDialog.classList.add("hidden");
         pendingProjectSwitch = null;
+        if (pendingSwitchChoice) {
+            var resolve = pendingSwitchChoice;
+            pendingSwitchChoice = null;
+            resolve(null);
+        }
+    }
+    var pendingSwitchChoice = null;
+    function chooseSwitchBehavior(description) {
+        if (pendingProjectSwitch || pendingSwitchChoice || projectHealthBusy) {
+            return Promise.resolve(null);
+        }
+        return new Promise(function (resolve) {
+            pendingSwitchChoice = resolve;
+            projectSwitchDialog.querySelector("#project-switch-description").textContent = description;
+            projectSwitchDialog.querySelector('input[value="gradual"]').checked = true;
+            projectSwitchDialog.classList.remove("hidden");
+            projectSwitchDialog.querySelector("[data-switch-cancel]").focus();
+        });
     }
     function openProjectSwitchDialog(target, actor) {
         if (projectHealthBusy || pendingProjectSwitch) return;
@@ -2723,6 +2798,14 @@ function applyVersionBadge(cfg) {
         }
     });
     projectSwitchDialog.querySelector("[data-switch-confirm]").addEventListener("click", function () {
+        if (pendingSwitchChoice) {
+            var choice = projectSwitchDialog.querySelector('input[name="project-switch-mode"]:checked');
+            var resolveChoice = pendingSwitchChoice;
+            pendingSwitchChoice = null;
+            projectSwitchDialog.classList.add("hidden");
+            resolveChoice(choice ? choice.value : "gradual");
+            return;
+        }
         if (!pendingProjectSwitch || projectHealthBusy) return;
         var action = pendingProjectSwitch;
         var selectedMode = projectSwitchDialog.querySelector('input[name="project-switch-mode"]:checked');
@@ -2769,7 +2852,7 @@ loadConfigCached();
     loadPauseStatus();
     loadProjectHealth();
     setInterval(function () {
-        if (pageIsVisible && !projectHealthBusy) loadProjectHealth();
+        if (pageIsVisible && !projectHealthBusy && !pendingSwitchChoice) loadProjectHealth();
     }, PROJECT_HEALTH_REFRESH_INTERVAL);
 
 })();
