@@ -110,6 +110,8 @@ def _default_runtime() -> dict[str, Any]:
         "last_automatic_failback_at": None,
         "last_automatic_transition": None,
         "fleet_mode": "primary",
+        "healthy_recovery_reference": None,
+        "frozen_recovery_reference": None,
         "last_automatic_result": None,
         "last_evaluated_sample_at": None,
         "last_evaluation_at": None,
@@ -678,6 +680,33 @@ def evaluate_project_health(project_slug: str, now: float | None = None) -> dict
     observation_at = latest_sample_at
     if queue_reason and isinstance(queue.get("updated_at"), (int, float)):
         observation_at = max(observation_at or 0.0, float(queue["updated_at"]))
+    # Preserve only independently healthy, fully-primary observations. Never
+    # learn a new recovery target from degraded canaries or mixed placement.
+    if (
+        project_slug == policy.get("primary_project")
+        and readiness.get("established")
+        and recent_data_current
+        and rolling_baseline.get("complete")
+        and all(
+            isinstance(r, (int, float)) and not isinstance(r, bool)
+            and math.isfinite(r) and r >= HEALTHY_RATIO
+            for r in (item_ratio, byte_ratio)
+        )
+        and all(
+            isinstance(rolling_baseline.get(k), (int, float))
+            and math.isfinite(rolling_baseline[k])
+            and rolling_baseline[k] > 0
+            for k in ("items_per_hour", "bytes_per_hour")
+        )
+    ):
+        with _lock:
+            if _runtime.get("fleet_mode") == "primary" and not _runtime.get("failover_in_progress"):
+                _runtime["healthy_recovery_reference"] = {
+                    "project": project_slug,
+                    "items_per_hour": rolling_baseline["items_per_hour"],
+                    "bytes_per_hour": rolling_baseline["bytes_per_hour"],
+                    "captured_at": current_time,
+                }
     operator_state = _operator_state(state, get_runtime(), policy, current_time)
     return {
         "project": project_slug,
@@ -1161,6 +1190,11 @@ def complete_automatic_failover(switched: int, failed: int, results: dict[str, A
         now = time.time()
         _runtime["failover_in_progress"] = False
         _runtime["last_automatic_failover_at"] = now
+        primary = get_policy().get("primary_project")
+        candidate = _runtime.get("healthy_recovery_reference")
+        if (_runtime.get("frozen_recovery_reference") is None
+                and isinstance(candidate, dict) and candidate.get("project") == primary):
+            _runtime["frozen_recovery_reference"] = copy.deepcopy(candidate)
         _runtime["last_automatic_transition"] = "failover"
         _runtime["fleet_mode"] = "secondary" if failed == 0 else "mixed"
         _runtime["cooldown_until"] = now + get_policy()["cooldown_hours"] * 3600
@@ -1200,8 +1234,15 @@ def register_automatic_recovery_evaluation(
     queue = evaluation.get("queue", {})
     readiness = evaluation.get("baseline", {})
     observation_at = evaluation.get("observation_at", recent.get("latest_sample_at"))
-    item_ratio = evaluation.get("item_activity_ratio")
-    byte_ratio = evaluation.get("byte_activity_ratio")
+    frozen = runtime.get("frozen_recovery_reference")
+    if isinstance(frozen, dict) and frozen.get("project") == policy.get("primary_project"):
+        item_reference = frozen.get("items_per_hour")
+        byte_reference = frozen.get("bytes_per_hour")
+        item_ratio = _ratio(recent.get("items", 0.0), item_reference) if isinstance(item_reference, (int, float)) and math.isfinite(item_reference) and item_reference > 0 else None
+        byte_ratio = _ratio(recent.get("bytes", 0.0), byte_reference) if isinstance(byte_reference, (int, float)) and math.isfinite(byte_reference) and byte_reference > 0 else None
+    else:
+        item_ratio = None
+        byte_ratio = None
     runway_minutes = queue.get("runway_minutes")
     cooldown_until = runtime.get("cooldown_until")
     cooldown_complete = not cooldown_until or current_time >= float(cooldown_until)
@@ -1280,6 +1321,7 @@ def register_automatic_recovery_evaluation(
         "new_sample": new_sample,
         "qualifying": qualifying,
         "activity_recovered": activity_recovered,
+        "frozen_reference_available": isinstance(frozen, dict) and frozen.get("project") == policy.get("primary_project"),
         "queue_sufficient": queue_sufficient,
         "cooldown_complete": cooldown_complete,
         "runtime": get_runtime(),
@@ -1325,6 +1367,8 @@ def complete_automatic_failback(
         _runtime["last_automatic_failback_at"] = now
         _runtime["last_automatic_transition"] = "failback"
         _runtime["fleet_mode"] = "primary" if failed == 0 else "mixed"
+        if failed == 0:
+            _runtime["frozen_recovery_reference"] = None
         _runtime["cooldown_until"] = now + get_policy()["cooldown_hours"] * 3600
         _runtime["consecutive_stalled_evaluations"] = 0
         _runtime["consecutive_recovered_evaluations"] = 0
@@ -1358,6 +1402,8 @@ def reset_primary_baseline(confirmation: str, actor: str = "dashboard") -> dict[
         deleted_samples = len(previous_samples)
         _project_history.pop(primary, None)
         _baseline_established.pop(primary, None)
+        _runtime["healthy_recovery_reference"] = None
+        _runtime["frozen_recovery_reference"] = None
         _runtime["consecutive_stalled_evaluations"] = 0
         _runtime["last_evaluated_sample_at"] = None
         _runtime["last_evaluation_reason"] = None
