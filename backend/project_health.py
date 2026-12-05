@@ -557,24 +557,24 @@ def _classify_state(
         return "Monitoring delayed"
     if not readiness.get("sufficient_volume"):
         return "Building baseline"
-    available = [ratio for ratio in (item_ratio, byte_ratio) if ratio is not None]
-    if not available:
-        return "Building baseline"
-    # Either productive signal is enough to show that useful work is flowing.
-    strongest_ratio = max(available)
-    both_stalled = (
-        item_ratio is not None
-        and byte_ratio is not None
-        and item_ratio < STALLED_RATIO
-        and byte_ratio < STALLED_RATIO
-    )
-    if both_stalled:
+    # Both independent signals must be valid before declaring a project healthy.
+    ratios = (item_ratio, byte_ratio)
+    if not all(
+        isinstance(ratio, (int, float))
+        and not isinstance(ratio, bool)
+        and math.isfinite(ratio)
+        for ratio in ratios
+    ):
+        return "Reduced activity"
+    if all(ratio < STALLED_RATIO for ratio in ratios):
         return "Likely stalled"
-    if previous_state in ("Reduced activity", "Likely stalled") and strongest_ratio >= RECOVERY_RATIO:
-        if strongest_ratio < HEALTHY_RATIO:
-            return "Recovering"
-    if strongest_ratio >= HEALTHY_RATIO:
+    if all(ratio >= HEALTHY_RATIO for ratio in ratios):
         return "Healthy"
+    if (
+        previous_state in ("Reduced activity", "Likely stalled", "Recovering")
+        and all(ratio >= FAILBACK_RECOVERY_RATIO for ratio in ratios)
+    ):
+        return "Recovering"
     return "Reduced activity"
 
 def _operator_state(
@@ -654,6 +654,28 @@ def evaluate_project_health(project_slug: str, now: float | None = None) -> dict
     byte_ratio = _ratio(
         recent_bytes,
         rolling_baseline["bytes_per_hour"] if readiness["established"] and baseline_values_available else 0.0,
+    )
+    runtime_snapshot = get_runtime()
+    frozen = runtime_snapshot.get("frozen_recovery_reference")
+    frozen_reference_valid = (
+        project_slug == policy.get("primary_project")
+        and isinstance(frozen, dict)
+        and frozen.get("project") == project_slug
+        and all(
+            isinstance(frozen.get(key), (int, float))
+            and not isinstance(frozen.get(key), bool)
+            and math.isfinite(frozen[key])
+            and frozen[key] > 0
+            for key in ("items_per_hour", "bytes_per_hour")
+        )
+    )
+    frozen_item_ratio = (
+        _ratio(recent_items, frozen["items_per_hour"])
+        if frozen_reference_valid and recent_data_current else None
+    )
+    frozen_byte_ratio = (
+        _ratio(recent_bytes, frozen["bytes_per_hour"])
+        if frozen_reference_valid and recent_data_current else None
     )
     recent_items_per_minute = recent_items / max(1.0, RECENT_WINDOW_SECONDS / 60.0)
     queue = get_project_queue(project_slug)
@@ -741,6 +763,20 @@ def evaluate_project_health(project_slug: str, now: float | None = None) -> dict
         },
         "item_activity_ratio": item_ratio,
         "byte_activity_ratio": byte_ratio,
+        "rolling_activity_ratios": {"items": item_ratio, "bytes": byte_ratio},
+        "frozen_recovery": {
+            "available": frozen_reference_valid,
+            "reference": copy.deepcopy(frozen) if frozen_reference_valid else None,
+            "item_activity_ratio": frozen_item_ratio,
+            "byte_activity_ratio": frozen_byte_ratio,
+            "required_ratio": FAILBACK_RECOVERY_RATIO,
+            "meets_activity_threshold": (
+                frozen_item_ratio is not None
+                and frozen_byte_ratio is not None
+                and frozen_item_ratio >= FAILBACK_RECOVERY_RATIO
+                and frozen_byte_ratio >= FAILBACK_RECOVERY_RATIO
+            ),
+        },
         "limiting_activity_ratio": _minimum_ratio(item_ratio, byte_ratio),
         "strongest_activity_ratio": max(
             [ratio for ratio in (item_ratio, byte_ratio) if ratio is not None],

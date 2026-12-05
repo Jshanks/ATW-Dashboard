@@ -412,6 +412,44 @@ class ProjectHealthSmokeTests(unittest.TestCase):
         self.assertFalse(classifications["warrior-05"]["switchable"])
 
 
+    def test_health_requires_both_indicators(self) -> None:
+        readiness = {"established": True, "sufficient_volume": True}
+        classify = project_health._classify_state
+        self.assertEqual(classify(readiness, 1.06, 0.04, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, 0.04, 1.06, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, 0.75, 0.75, None, True, None), "Healthy")
+        self.assertEqual(classify(readiness, 0.74, 1.10, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, 0.10, 0.10, None, True, None), "Likely stalled")
+        self.assertEqual(classify(readiness, 0.60, 0.60, "Reduced activity", True, None), "Recovering")
+        self.assertEqual(classify(readiness, 0.60, 0.49, "Reduced activity", True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, None, 1.0, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, float("nan"), 1.0, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, 1.0, 1.0, None, False, None), "Monitoring delayed")
+
+    def test_frozen_ratios_are_separate_from_rolling_health(self) -> None:
+        self._establish_minimum_baseline()
+        with project_health._lock:
+            project_health._runtime["fleet_mode"] = "secondary"
+            project_health._runtime["frozen_recovery_reference"] = {
+                "project": PROJECT, "items_per_hour": 100.0,
+                "bytes_per_hour": 10_000_000.0, "captured_at": BASE_TIME - 3600,
+            }
+        evaluation = project_health.evaluate_project_health(PROJECT, now=BASE_TIME)
+        frozen = evaluation["frozen_recovery"]
+        self.assertTrue(frozen["available"])
+        self.assertAlmostEqual(frozen["item_activity_ratio"], evaluation["recent"]["items"] / 100)
+        self.assertAlmostEqual(frozen["byte_activity_ratio"], evaluation["recent"]["bytes"] / 10_000_000)
+        self.assertEqual(evaluation["rolling_activity_ratios"]["items"], evaluation["item_activity_ratio"])
+        self.assertEqual(evaluation["rolling_activity_ratios"]["bytes"], evaluation["byte_activity_ratio"])
+        self.assertEqual(frozen["required_ratio"], 0.5)
+        self.assertFalse(frozen["meets_activity_threshold"])
+        with project_health._lock:
+            project_health._runtime["frozen_recovery_reference"] = None
+        missing = project_health.evaluate_project_health(PROJECT, now=BASE_TIME)["frozen_recovery"]
+        self.assertFalse(missing["available"])
+        self.assertIsNone(missing["item_activity_ratio"])
+        self.assertIsNone(missing["byte_activity_ratio"])
+
     def test_insufficient_volume_displays_building_baseline(self) -> None:
         self._record_window(
             PROJECT,
