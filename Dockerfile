@@ -1,4 +1,4 @@
-FROM node:24-alpine AS css-builder
+FROM node:25-alpine AS css-builder
 
 WORKDIR /build
 
