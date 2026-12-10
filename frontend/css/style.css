@@ -649,10 +649,6 @@ body {
     color: rgb(74 222 128);
 }
 
-.project-health-state-recovering {
-    color: rgb(45 212 191);
-}
-
 .project-health-state-reduced {
     color: rgb(250 204 21);
 }

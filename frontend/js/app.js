@@ -2143,7 +2143,6 @@ function applyVersionBadge(cfg) {
 
     function healthStateClass(state) {
         if (state === "Healthy") return "project-health-state-healthy";
-        if (state === "Recovering") return "project-health-state-recovering";
         if (state === "Reduced activity") return "project-health-state-reduced";
         if (state === "Likely stalled") return "project-health-state-stalled";
         if (state === "Insufficient volume") return "project-health-state-insufficient";
@@ -2377,7 +2376,7 @@ function applyVersionBadge(cfg) {
             classes += " project-health-header-building";
         } else if (stateName === "Failing over" || stateName === "Returning to primary") {
             classes += " project-health-header-attention";
-        } else if (stateName === "Healthy" || stateName === "Recovering") {
+        } else if (stateName === "Healthy") {
             classes += " project-health-header-healthy";
         } else if (stateName === "Queue exhausted" || stateName === "Queue nearly exhausted" || stateName === "Likely stalled" || stateName === "Reduced activity") {
             classes += " project-health-header-warning";

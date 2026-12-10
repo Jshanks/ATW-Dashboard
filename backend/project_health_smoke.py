@@ -415,15 +415,19 @@ class ProjectHealthSmokeTests(unittest.TestCase):
     def test_health_requires_both_indicators(self) -> None:
         readiness = {"established": True, "sufficient_volume": True}
         classify = project_health._classify_state
-        self.assertEqual(classify(readiness, 1.06, 0.04, None, True, None), "Reduced activity")
-        self.assertEqual(classify(readiness, 0.04, 1.06, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, 1.06, 0.04, None, True, None), "Healthy")
+        self.assertEqual(classify(readiness, 0.04, 1.06, None, True, None), "Healthy")
         self.assertEqual(classify(readiness, 0.75, 0.75, None, True, None), "Healthy")
-        self.assertEqual(classify(readiness, 0.74, 1.10, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, 0.74, 1.10, None, True, None), "Healthy")
         self.assertEqual(classify(readiness, 0.10, 0.10, None, True, None), "Likely stalled")
-        self.assertEqual(classify(readiness, 0.60, 0.60, "Reduced activity", True, None), "Recovering")
-        self.assertEqual(classify(readiness, 0.60, 0.49, "Reduced activity", True, None), "Reduced activity")
-        self.assertEqual(classify(readiness, None, 1.0, None, True, None), "Reduced activity")
-        self.assertEqual(classify(readiness, float("nan"), 1.0, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, 0.60, 0.60, "Reduced activity", True, None), "Healthy")
+        self.assertEqual(classify(readiness, 0.60, 0.49, "Reduced activity", True, None), "Healthy")
+        self.assertEqual(classify(readiness, None, 1.0, None, True, None), "Monitoring delayed")
+        self.assertEqual(classify(readiness, float("nan"), 1.0, None, True, None), "Monitoring delayed")
+        self.assertEqual(classify(readiness, 0.45, 0.45, None, True, None), "Reduced activity")
+        self.assertEqual(classify(readiness, 0.50, 0.49, None, True, None), "Healthy")
+        self.assertEqual(classify(readiness, 0.24, 0.24, None, True, None), "Likely stalled")
+        self.assertEqual(classify(readiness, 0.45, 0.45, None, True, "queue_low"), "Queue nearly exhausted")
         self.assertEqual(classify(readiness, 1.0, 1.0, None, False, None), "Monitoring delayed")
 
     def test_frozen_ratios_are_separate_from_rolling_health(self) -> None:
@@ -750,31 +754,18 @@ class ProjectHealthSmokeTests(unittest.TestCase):
                 self.assertEqual([entry["event"] for entry in project_health.get_decision_log()],
                                  [terminal_event])
 
-    def test_health_progress_is_suppressed_without_losing_observed_state(self) -> None:
-        states = ["Recovering", "Reduced activity", "Recovering",
-                  "Evaluating primary recovery 1/5", "Evaluating primary recovery 2/5",
-                  "Evaluating primary recovery 3/5", "Evaluating primary recovery 4/5"]
+    def test_advisory_confirmation_and_stall_logging(self) -> None:
+        states = ["Healthy", "Reduced activity", "Healthy", "Reduced activity",
+                  "Reduced activity", "Healthy", "Healthy", "Likely stalled"]
         with patch.object(project_health, "evaluate_project_health", side_effect=[
-            {"state": state, "item_activity_ratio": 0.5, "byte_activity_ratio": 0.5}
+            {"state": state, "item_activity_ratio": 0.45, "byte_activity_ratio": 0.45}
             for state in states
         ]):
             for state in states:
-                result = project_health.update_health_state_log(PROJECT)
-                self.assertEqual(result["state"], state)
-                self.assertEqual(project_health._observed_health_states[PROJECT], state)
-        self.assertEqual(project_health.get_decision_log(), [])
-
-    def test_significant_health_outcome_is_recorded(self) -> None:
-        with patch.object(project_health, "evaluate_project_health", side_effect=[
-            {"state": state, "item_activity_ratio": 0.1, "byte_activity_ratio": 0.1}
-            for state in ("Reduced activity", "Likely stalled", "Recovering", "Healthy")
-        ]):
-            for _ in range(4):
                 project_health.update_health_state_log(PROJECT)
         events = project_health.get_decision_log()
         self.assertEqual([entry["details"]["to_state"] for entry in events],
-                         ["Healthy", "Likely stalled"])
-        self.assertTrue(all(entry["project_role"] == "primary" for entry in events))
+                         ["Likely stalled", "Healthy", "Reduced activity"])
 
     def test_legacy_entries_remain_unchanged(self) -> None:
         legacy = {"timestamp": 1.0, "event": "health_state_changed", "actor": "monitor",

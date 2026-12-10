@@ -57,6 +57,7 @@ MINIMUM_BASELINE_BYTES_PER_HOUR = 1024 * 1024
 # Ratios compare the latest complete hour with the rolling configured baseline,
 # excluding that recent hour so current activity does not grade itself.
 HEALTHY_RATIO = 0.75
+ADVISORY_REDUCED_RATIO = 0.50
 REDUCED_RATIO = 0.35
 STALLED_RATIO = 0.25
 RECOVERY_RATIO = 0.35
@@ -557,25 +558,16 @@ def _classify_state(
         return "Monitoring delayed"
     if not readiness.get("sufficient_volume"):
         return "Building baseline"
-    # Both independent signals must be valid before declaring a project healthy.
+    # Only two valid, low activity signals justify an advisory warning.
     ratios = (item_ratio, byte_ratio)
-    if not all(
-        isinstance(ratio, (int, float))
-        and not isinstance(ratio, bool)
-        and math.isfinite(ratio)
-        for ratio in ratios
-    ):
-        return "Reduced activity"
-    if all(ratio < STALLED_RATIO for ratio in ratios):
+    if not all(isinstance(r, (int, float)) and not isinstance(r, bool)
+               and math.isfinite(r) for r in ratios):
+        return "Monitoring delayed"
+    if all(r < STALLED_RATIO for r in ratios):
         return "Likely stalled"
-    if all(ratio >= HEALTHY_RATIO for ratio in ratios):
-        return "Healthy"
-    if (
-        previous_state in ("Reduced activity", "Likely stalled", "Recovering")
-        and all(ratio >= FAILBACK_RECOVERY_RATIO for ratio in ratios)
-    ):
-        return "Recovering"
-    return "Reduced activity"
+    if all(r < ADVISORY_REDUCED_RATIO for r in ratios):
+        return "Reduced activity"
+    return "Healthy"
 
 def _operator_state(
     health_state: str,
@@ -784,37 +776,32 @@ def evaluate_project_health(project_slug: str, now: float | None = None) -> dict
         ),
     }
 
-def update_health_state_log(project_slug: str) -> dict[str, Any]:
-    """Track every observed state, but audit only meaningful health transitions.
+_advisory_pending: dict[str, tuple[str, int]] = {}
 
-    Monitoring and classification remain independent of decision-log suppression.
-    """
+
+def update_health_state_log(project_slug: str) -> dict[str, Any]:
+    """Log confirmed advisory changes and immediate critical health changes."""
     evaluation = evaluate_project_health(project_slug)
     with _lock:
         previous = _last_health_state_locked(project_slug)
         current = evaluation["state"]
-        if previous != current:
+        if previous == current:
+            _advisory_pending.pop(project_slug, None)
+        else:
+            if previous in ("Healthy", "Reduced activity") and current in ("Healthy", "Reduced activity"):
+                candidate, count = _advisory_pending.get(project_slug, (None, 0))
+                count = count + 1 if candidate == current else 1
+                if count < 2:
+                    _advisory_pending[project_slug] = (current, count)
+                    return evaluation
+            _advisory_pending.pop(project_slug, None)
             _observed_health_states[project_slug] = current
-            # Intermediate counters and short-lived throughput oscillations are
-            # operational observations, not durable decisions.
-            def category(state: str | None) -> str:
-                if not state:
-                    return "initial"
-                if state.startswith("Evaluating "):
-                    return "evaluation"
-                if state in ("Recovering", "Reduced activity", "Building baseline"):
-                    return "transient"
-                if state in ("Healthy", "Failover cooldown"):
-                    return "healthy"
-                if state in ("Likely stalled", "Queue exhausted", "Queue nearly exhausted"):
-                    return "unhealthy"
-                return "other"
-
-            before, after = category(previous), category(current)
-            if after in ("healthy", "unhealthy") and before != after:
+            important = {"Healthy", "Reduced activity", "Likely stalled",
+                         "Queue exhausted", "Queue nearly exhausted"}
+            if previous is not None and current in important:
                 _append_decision_locked(
                     "health_state_changed",
-                    "Project health: %s -> %s" % (previous or "uninitialized", current),
+                    "Project health: %s -> %s" % (previous, current),
                     "monitor",
                     {"project": project_slug, "from_state": previous,
                      "to_state": current,
