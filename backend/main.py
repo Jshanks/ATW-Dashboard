@@ -1429,7 +1429,7 @@ async def execute_manual_project_failover(request: ManualFailoverRequest):
 async def _execute_automatic_failover():
     policy = project_health.get_policy()
     assignments = project_health.get_role_assignments()
-    fallback_names = [name for name, role in assignments.items() if role == "fallback_fleet"]
+    fallback_names = _eligible_project_health_fallback_names()
     primary_canaries = [name for name, role in assignments.items() if role == "primary_canary"]
     results = {}
     restart_results = {}
@@ -1482,10 +1482,7 @@ async def _execute_automatic_failback():
     """Return eligible Fallback-fleet Warriors from secondary to primary."""
     policy = project_health.get_policy()
     assignments = project_health.get_role_assignments()
-    fallback_names = [
-        name for name, role in assignments.items()
-        if role == "fallback_fleet"
-    ]
+    fallback_names = _eligible_project_health_fallback_names()
     results = {}
     restart_results = {}
     for start in range(0, len(fallback_names), _MANUAL_FAILOVER_BATCH_SIZE):
@@ -1541,52 +1538,44 @@ async def _execute_automatic_failback():
     )
 
 
-def _reconcile_project_health_startup_placement() -> bool:
-    """Reconcile persisted mode once actual fallback placement is observable.
-
-    Never infer placement from a default or missing project during startup.
-    An unresolved Warrior delays reconciliation rather than incorrectly
-    declaring the managed fleet fully primary or secondary.
-    """
+def _eligible_project_health_fallback_names():
     assignments = project_health.get_role_assignments()
-    fallback_names = [
-        name for name, role in assignments.items() if role == "fallback_fleet"
-    ]
-    if not fallback_names:
-        return True
+    policy = project_health.get_policy()
+    return sorted(name for name, client in clients.items()
+                  if assignments.get(name) == "fallback_fleet"
+                  and name not in _pause_state
+                  and client.status.connection_state == ConnectionState.ONLINE
+                  and not client.status.restarting
+                  and client.status.project_slug in (policy["primary_project"], policy["fallback_project"]))
 
-    observed = []
-    for name in fallback_names:
-        client = clients.get(name)
-        if client is None:
-            return False
-        status = client.status
-        if (
-            status.connection_state != ConnectionState.ONLINE
-            or not str(status.project_slug or "").strip()
-        ):
-            return False
-        observed.append(status)
 
+def _reconcile_project_health_startup_placement() -> bool:
     if _project_health_transition_lock.locked():
         return False
+    return project_health.reconcile_live_fleet(
+        (client.status for client in clients.values()), _pause_state.keys()
+    )["ready"]
 
-    placement = project_health.get_fleet_placement(observed)
-    counts = placement["counts"]
-    total = len(fallback_names)
-    actual_mode = (
-        "primary" if counts["primary"] == total
-        else "secondary" if counts["secondary"] == total
-        else "mixed"
-    )
-    if project_health.get_runtime().get("fleet_mode") != actual_mode:
-        project_health.complete_manual_fleet_switch(
-            destination="primary" if actual_mode == "primary" else "secondary",
-            instances=observed,
-            actor="startup-reconciliation",
-        )
-        logger.warning("Project Health startup reconciled fleet mode to %s", actual_mode)
-    return True
+
+async def _rejoin_project_health_fallback(policy, reconciliation):
+    """Finish an already authorized secondary transition without restarting cooldown."""
+    if reconciliation.get("intended_fleet_mode") != "secondary":
+        return
+    names = [name for name in reconciliation["eligible_fallback"]
+             if clients[name].status.project_slug == policy["primary_project"]]
+    for start in range(0, len(names), _MANUAL_FAILOVER_BATCH_SIZE):
+        current = project_health.get_policy()
+        if not current.get("monitoring_enabled") or not current.get("automatic_failover_enabled"):
+            break
+        if any(current.get(k) != policy.get(k) for k in ("primary_project", "fallback_project")):
+            break
+        batch = names[start:start + _MANUAL_FAILOVER_BATCH_SIZE]
+        results = dict(await asyncio.gather(*(
+            _switch_failover_instance(name, policy["fallback_project"], policy) for name in batch)))
+        await _restart_switched_project_health_warriors(batch, results)
+        logger.info("Project Health secondary reconciliation: %s", _summarize_project_switch_results(results))
+        if start + _MANUAL_FAILOVER_BATCH_SIZE < len(names):
+            await asyncio.sleep(_MANUAL_FAILOVER_BATCH_DELAY_SECONDS)
 
 
 async def _automatic_failover_loop():
@@ -1597,7 +1586,6 @@ async def _automatic_failover_loop():
     confirmation sequence, or a low-runway project forces a fresh queue lookup.
     A final forced lookup verifies the fallback immediately before switching.
     """
-    startup_reconciled = False
     queue_monitoring_accelerated = False
     last_primary_todo_refresh_at = 0.0
     last_fallback_todo_refresh_at = 0.0
@@ -1605,10 +1593,6 @@ async def _automatic_failover_loop():
     while True:
         try:
             await asyncio.sleep(_PROJECT_HEALTH_EVALUATION_INTERVAL_SECONDS)
-            if not startup_reconciled:
-                startup_reconciled = _reconcile_project_health_startup_placement()
-                if not startup_reconciled:
-                    continue
             # Do not evaluate or start an automatic transition while a manual
             # transition owns the fleet. The next five-minute tick can retry.
             if _project_health_transition_lock.locked():
@@ -1622,6 +1606,11 @@ async def _automatic_failover_loop():
                 if not primary_project or not policy.get("monitoring_enabled"):
                     continue
 
+                reconciliation = project_health.reconcile_live_fleet(
+                    (client.status for client in clients.values()), _pause_state.keys()
+                )
+                if not reconciliation.get("ready"):
+                    continue
                 evaluation = project_health.update_health_state_log(primary_project)
                 runtime = project_health.get_runtime()
                 confirmation_active = int(runtime.get("consecutive_stalled_evaluations", 0)) > 0
@@ -1686,7 +1675,16 @@ async def _automatic_failover_loop():
                     continue
 
                 runtime = project_health.get_runtime()
-                if runtime.get("fleet_mode") in ("secondary", "mixed"):
+                intended = reconciliation.get("intended_fleet_mode")
+                if (intended == "secondary" and policy.get("automatic_failover_enabled")
+                        and evaluation.get("decision_reason") in ("throughput_stalled", "queue_low", "queue_exhausted")
+                        and fallback_queue and fallback_queue.get("available")
+                        and not fallback_queue.get("stale") and fallback_queue.get("todo_items", 0) > 0):
+                    await _rejoin_project_health_fallback(policy, reconciliation)
+                    continue
+                if runtime.get("fleet_mode") == "secondary" or (
+                    runtime.get("fleet_mode") == "mixed" and intended != "primary"
+                ):
                     recovery_decision = (
                         project_health.register_automatic_recovery_evaluation(
                             evaluation
@@ -1783,9 +1781,7 @@ async def _automatic_failover_loop():
                         fallback_project,
                     )
                     project_health.complete_automatic_failover(
-                        False,
-                        fallback_project,
-                        "Fallback reports zero queued items",
+                        0, 1, {"reason": "Fallback reports zero queued items"},
                     )
                     continue
 

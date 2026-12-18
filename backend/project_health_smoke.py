@@ -567,10 +567,97 @@ class ProjectHealthSmokeTests(unittest.TestCase):
             "primary", self._manual_fleet("primary", "primary"))
         self.assertEqual(complete["fleet_mode"], "primary")
 
+    @staticmethod
+    def _live_warrior(name, project=PROJECT, connection="online", restarting=False, host="site-a"):
+        return {"name": name, "project_slug": project, "connection_state": connection,
+                "restarting": restarting, "host": host}
+
+    def test_live_reconciliation_retains_94_roles_with_four_offline(self):
+        names = [f"fallback-{index:02d}" for index in range(94)]
+        with project_health._lock:
+            project_health._role_assignments = {
+                **dict.fromkeys(names, "fallback_fleet"), "canary": "primary_canary"}
+            project_health._runtime["fleet_mode"] = "mixed"
+        rows = [self._live_warrior(name) for name in names[:90]]
+        rows.extend(self._live_warrior(name, FALLBACK, "offline") for name in names[90:])
+        rows.append(self._live_warrior("canary"))
+        result = project_health.reconcile_live_fleet(rows, now=BASE_TIME)
+        self.assertTrue(result["ready"])
+        self.assertEqual(result["fleet_mode"], "primary")
+        self.assertEqual(result["eligible_fallback"], names[:90])
+        self.assertEqual(project_health.get_role_assignments(),
+                         {**dict.fromkeys(names, "fallback_fleet"), "canary": "primary_canary"})
+        for row in rows[:90]:
+            row["project_slug"] = FALLBACK
+        result = project_health.reconcile_live_fleet(rows, now=BASE_TIME + 300)
+        self.assertEqual(result["fleet_mode"], "secondary")
+        self.assertEqual(result["eligible_fallback"], names[:90])
+
+    def test_live_reconciliation_holds_without_confirmed_fallback(self):
+        with project_health._lock:
+            project_health._role_assignments = {"offline": "fallback_fleet", "canary": "primary_canary"}
+        rows = [self._live_warrior("offline", FALLBACK, "offline"), self._live_warrior("canary")]
+        result = project_health.reconcile_live_fleet(rows, now=BASE_TIME)
+        self.assertFalse(result["ready"])
+        self.assertIsNone(result["fleet_mode"])
+        self.assertEqual(result["eligible_fallback"], [])
+
+    def test_live_reconciliation_enrolls_and_readmits_only_eligible_members(self):
+        with project_health._lock:
+            project_health._role_assignments = {"returning": "fallback_fleet", "canary": "primary_canary"}
+            project_health._runtime["intended_fleet_mode"] = "secondary"
+        returning = self._live_warrior("returning", PROJECT, "offline")
+        rows = [returning, self._live_warrior("canary"), self._live_warrior("new", FALLBACK),
+                self._live_warrior("unrelated", "other-project"), self._live_warrior("unknown", ""),
+                self._live_warrior("paused"), self._live_warrior("restarting", restarting=True)]
+        result = project_health.reconcile_live_fleet(rows, {"paused"}, now=BASE_TIME)
+        self.assertEqual(result["added"], ["new"])
+        self.assertEqual(result["eligible_fallback"], ["new"])
+        returning["connection_state"] = "online"
+        result = project_health.reconcile_live_fleet(rows, {"paused"}, now=BASE_TIME + 300)
+        self.assertEqual(result["eligible_fallback"], ["new", "returning"])
+        self.assertEqual(result["fleet_mode"], "mixed")
+        self.assertEqual(result["intended_fleet_mode"], "secondary")
+        self.assertEqual(set(project_health.get_role_assignments()), {"new", "returning", "canary"})
+
+    def test_live_canary_replacement_waits_and_prefers_host_diversity(self):
+        with project_health._lock:
+            project_health._role_assignments = {"old": "primary_canary", "stable": "primary_canary",
+                                                "same-host": "fallback_fleet", "other-host": "fallback_fleet"}
+        old = self._live_warrior("old", connection="offline")
+        rows = [old, self._live_warrior("stable"), self._live_warrior("same-host"),
+                self._live_warrior("other-host", host="site-b")]
+        for elapsed in (0, 299):
+            result = project_health.reconcile_live_fleet(rows, now=BASE_TIME + elapsed)
+            self.assertEqual(result["canary_replacements"], [])
+        result = project_health.reconcile_live_fleet(rows, now=BASE_TIME + 300)
+        self.assertEqual(result["canary_replacements"], [{"previous": "old", "replacement": "other-host"}])
+        old["connection_state"] = "online"
+        result = project_health.reconcile_live_fleet(rows, now=BASE_TIME + 600)
+        self.assertEqual(result["canary_replacements"], [])
+        self.assertEqual(project_health.get_role_assignments()["old"], "fallback_fleet")
+        self.assertEqual(project_health.get_role_assignments()["other-host"], "primary_canary")
+
+    def test_live_reconciliation_preserves_cooldown_reference_and_unchanged_counter(self):
+        reference = {"project": PROJECT, "items_per_hour": 100.0, "bytes_per_hour": 10000000.0,
+                     "captured_at": BASE_TIME - 3600}
+        with project_health._lock:
+            project_health._role_assignments = {"fallback": "fallback_fleet"}
+            project_health._runtime.update(fleet_mode="primary", cooldown_until=BASE_TIME + 3600,
+                                           consecutive_stalled_evaluations=2,
+                                           frozen_recovery_reference=copy.deepcopy(reference))
+        rows = [self._live_warrior("fallback")]
+        for elapsed in (0, 300):
+            project_health.reconcile_live_fleet(rows, now=BASE_TIME + elapsed)
+        runtime = project_health.get_runtime()
+        self.assertEqual(runtime["consecutive_stalled_evaluations"], 2)
+        self.assertEqual(runtime["cooldown_until"], BASE_TIME + 3600)
+        self.assertEqual(runtime["frozen_recovery_reference"], reference)
+
     def test_manual_switch_preserves_unknown_and_unrelated(self) -> None:
         result = project_health.complete_manual_fleet_switch(
             "primary", self._manual_fleet("primary", "unknown", "other"))
-        self.assertEqual(result["fleet_mode"], "mixed")
+        self.assertEqual(result["fleet_mode"], "primary")
         self.assertEqual(result["managed_counts"]["unknown"], 1)
         self.assertEqual(result["managed_counts"]["other"], 1)
 
@@ -850,6 +937,7 @@ class ManualFailoverContractTests(unittest.TestCase):
         namespace = {
             "project_health": project_health,
             "clients": clients,
+            "_pause_state": {},
             "ConnectionState": ConnectionState,
             "_manual_failover_lock": SimpleNamespace(locked=lambda: False),
             "_project_health_transition_lock": threading.Lock(),
@@ -863,7 +951,7 @@ class ManualFailoverContractTests(unittest.TestCase):
         self.assertTrue(self._startup_reconciler(["secondary"] * 94))
         self.assertEqual(project_health.get_runtime()["fleet_mode"], "secondary")
         self.assertEqual(project_health.get_decision_log(1)[0]["actor"],
-                         "startup-reconciliation")
+                         "automation")
 
     def test_startup_reconciles_mixed_and_primary_fleets(self) -> None:
         self.assertTrue(self._startup_reconciler(["secondary", "primary"]))
@@ -871,13 +959,13 @@ class ManualFailoverContractTests(unittest.TestCase):
         self.assertTrue(self._startup_reconciler(["primary", "primary"], "mixed"))
         self.assertEqual(project_health.get_runtime()["fleet_mode"], "primary")
 
-    def test_startup_waits_for_missing_offline_or_unknown(self) -> None:
+    def test_startup_uses_confirmed_placement_despite_unavailable_members(self) -> None:
         for unresolved in ("missing", "offline", "unknown"):
             with self.subTest(unresolved=unresolved):
-                self.assertFalse(self._startup_reconciler(
+                self.assertTrue(self._startup_reconciler(
                     ["secondary", unresolved]))
                 self.assertEqual(project_health.get_runtime()["fleet_mode"],
-                                 "primary")
+                                 "secondary")
 
     def test_startup_noop_does_not_reset_cooldown(self) -> None:
         with project_health._lock:
@@ -893,7 +981,7 @@ class ManualFailoverContractTests(unittest.TestCase):
                     if isinstance(node, ast.AsyncFunctionDef)
                     and node.name == "_automatic_failover_loop")
         source = ast.get_source_segment(self.main_source, loop)
-        self.assertLess(source.index("_reconcile_project_health_startup_placement()"),
+        self.assertLess(source.index("project_health.reconcile_live_fleet("),
                         source.index("register_automatic_recovery_evaluation("))
 
     def test_manual_failover_model_accepts_only_saved_roles(self) -> None:

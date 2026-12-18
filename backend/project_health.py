@@ -111,6 +111,8 @@ def _default_runtime() -> dict[str, Any]:
         "last_automatic_failback_at": None,
         "last_automatic_transition": None,
         "fleet_mode": "primary",
+        "intended_fleet_mode": None,
+        "canary_unavailable_since": {},
         "healthy_recovery_reference": None,
         "frozen_recovery_reference": None,
         "last_automatic_result": None,
@@ -1064,6 +1066,101 @@ def log_manual_failover_decision(
     return copy.deepcopy(entry)
 
 
+def _confirmed_fleet_mode(counts: dict[str, int]) -> str | None:
+    """Unknown and unrelated placements are not evidence of either destination."""
+    primary, secondary = counts.get("primary", 0), counts.get("secondary", 0)
+    if primary and secondary:
+        return "mixed"
+    if primary:
+        return "primary"
+    if secondary:
+        return "secondary"
+    return None
+
+
+def reconcile_live_fleet(instances: Iterable[Any], paused_names: Iterable[str] = (),
+                         now: float | None = None) -> dict[str, Any]:
+    """Reconcile eligible roles and observed placement under caller transition lock.
+
+    Does not issue network commands. Caller must handle pending project switches.
+    Existing unavailable fallback roles remain saved; unrelated work is protected.
+    """
+    current_time = time.time() if now is None else float(now)
+    paused = set(paused_names)
+    raw = [item.model_dump() if hasattr(item, "model_dump") else dict(item)
+           for item in instances]
+    policy = get_policy()
+    primary, secondary = policy.get("primary_project"), policy.get("fallback_project")
+    eligible = {}
+    for item in raw:
+        name = item.get("name")
+        connection = item.get("connection_state")
+        if hasattr(connection, "value"):
+            connection = connection.value
+        if (name and name not in paused and connection == "online"
+                and not item.get("restarting") and item.get("project_slug") in (primary, secondary)
+                and item.get("project_slug")):
+            eligible[name] = item
+    with _lock:
+        if _runtime.get("failover_in_progress"):
+            return {"ready": False, "reason": "transition_in_progress"}
+        if not primary or not secondary or not _role_assignments:
+            return {"ready": False, "reason": "roles_or_policy_missing"}
+        added = []
+        replacements = []
+        for name in sorted(eligible):
+            if name not in _role_assignments:
+                _role_assignments[name] = "fallback_fleet"
+                added.append(name)
+        timers = _runtime.setdefault("canary_unavailable_since", {})
+        canaries = sorted(n for n, role in _role_assignments.items() if role == "primary_canary")
+        for name in canaries:
+            if name in eligible and eligible[name].get("project_slug") == primary:
+                timers.pop(name, None)
+                continue
+            since = timers.setdefault(name, current_time)
+            if current_time - since < 300:
+                continue
+            candidates = [n for n, item in eligible.items()
+                          if _role_assignments.get(n) == "fallback_fleet"
+                          and item.get("project_slug") == primary]
+            if not candidates:
+                continue
+            hosts = {str(eligible[n].get("host", "")) for n in canaries if n in eligible}
+            replacement = min(candidates, key=lambda n: (str(eligible[n].get("host", "")) in hosts, n))
+            _role_assignments[name] = "fallback_fleet"
+            _role_assignments[replacement] = "primary_canary"
+            timers.pop(name, None)
+            canaries.remove(name)
+            canaries.append(replacement)
+            replacements.append({"previous": name, "replacement": replacement})
+        counts = {"primary": 0, "secondary": 0}
+        for name, item in eligible.items():
+            if _role_assignments.get(name) == "fallback_fleet":
+                counts["primary" if item["project_slug"] == primary else "secondary"] += 1
+        actual = _confirmed_fleet_mode(counts)
+        previous = _runtime.get("fleet_mode", "primary")
+        if actual is not None and actual != previous:
+            _runtime["fleet_mode"] = actual
+            _runtime["consecutive_stalled_evaluations"] = 0
+            _runtime["consecutive_recovered_evaluations"] = 0
+            _runtime["automatic_failover_state"] = "waiting_for_new_sample"
+        intended = _runtime.get("intended_fleet_mode")
+        if intended not in ("primary", "secondary") and actual in ("primary", "secondary"):
+            intended = actual
+            _runtime["intended_fleet_mode"] = intended
+        if added or replacements or (actual is not None and actual != previous):
+            _append_decision_locked("fleet_reconciled", "Project Health fleet reconciled", "automation",
+                                    {"previous_mode": previous, "fleet_mode": actual,
+                                     "managed_counts": counts, "added": added, "canary_replacements": replacements})
+        result = {"ready": actual is not None, "fleet_mode": actual,
+                  "intended_fleet_mode": intended, "managed_counts": counts,
+                  "eligible_fallback": sorted(n for n in eligible if _role_assignments.get(n) == "fallback_fleet"),
+                  "added": added, "canary_replacements": replacements}
+    force_save()
+    return result
+
+
 def complete_manual_fleet_switch(
     destination: str,
     instances: Iterable[Any],
@@ -1088,18 +1185,15 @@ def complete_manual_fleet_switch(
     for item in managed:
         counts[item["placement"]] += 1
 
-    if counts["primary"] == len(managed):
-        fleet_mode = "primary"
-    elif counts["secondary"] == len(managed):
-        fleet_mode = "secondary"
-    else:
-        fleet_mode = "mixed"
-
+    fleet_mode = _confirmed_fleet_mode(counts)
+    if fleet_mode is None:
+        fleet_mode = get_runtime().get("fleet_mode", "primary")
     with _lock:
         previous_mode = _runtime.get("fleet_mode", "primary")
         previous_transition_active = bool(_runtime.get("failover_in_progress"))
         previous_automation_state = _runtime.get("automatic_failover_state")
         _runtime["fleet_mode"] = fleet_mode
+        _runtime["intended_fleet_mode"] = destination
         # Manual placement is authoritative only after the caller has serialized
         # this operation against automatic transitions. Clear stale transition
         # flags so the operator badge reflects current health rather than an
@@ -1219,6 +1313,7 @@ def complete_automatic_failover(switched: int, failed: int, results: dict[str, A
                 and isinstance(candidate, dict) and candidate.get("project") == primary):
             _runtime["frozen_recovery_reference"] = copy.deepcopy(candidate)
         _runtime["last_automatic_transition"] = "failover"
+        _runtime["intended_fleet_mode"] = "secondary"
         _runtime["fleet_mode"] = "secondary" if failed == 0 else "mixed"
         _runtime["cooldown_until"] = now + get_policy()["cooldown_hours"] * 3600
         _runtime["consecutive_stalled_evaluations"] = 0
@@ -1389,6 +1484,7 @@ def complete_automatic_failback(
         _runtime["failover_in_progress"] = False
         _runtime["last_automatic_failback_at"] = now
         _runtime["last_automatic_transition"] = "failback"
+        _runtime["intended_fleet_mode"] = "primary"
         _runtime["fleet_mode"] = "primary" if failed == 0 else "mixed"
         if failed == 0:
             _runtime["frozen_recovery_reference"] = None
@@ -1548,7 +1644,7 @@ def classify_instance_for_project_health(instance: Any) -> dict[str, Any]:
         connection = connection.value
     online = connection == "online"
     restarting = bool(raw.get("restarting"))
-    if not project:
+    if not online or restarting or not project:
         placement = "unknown"
     elif project == primary:
         placement = "primary"
